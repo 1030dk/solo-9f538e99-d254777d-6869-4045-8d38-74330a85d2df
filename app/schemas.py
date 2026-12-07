@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from .ptp import parse_clock_identity
 
 EvidenceMode = Literal["auto", "collected", "fresh"]
 
@@ -105,3 +107,92 @@ class DemoReplayRequest(BaseModel):
     grandmaster_identity: Optional[str] = Field(
         None, description="可选：重放报文携带的 GM（默认沿用当前 GM，以单独验证序号防护）"
     )
+
+
+# ------------------------------------------------------------------ 停钟预检
+def _validate_clock_identity(text: str) -> str:
+    """复用线格式解析器校验 ClockIdentity，非法时抛 pydantic 可识别的 ValueError。"""
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("ClockIdentity 不能为空")
+    try:
+        raw = parse_clock_identity(text)
+    except ValueError as exc:
+        raise ValueError(f"ClockIdentity 非法：{text!r}（{exc}）") from exc
+    return ":".join(f"{b:02x}" for b in raw)
+
+
+class DecommissionPrecheckRequest(BaseModel):
+    """停钟预检请求：填写待停边界钟的 ClockIdentity。"""
+
+    target_clock_identity: str = Field(
+        ...,
+        description="待停用边界钟的 ClockIdentity（8 字节，冒号/十六进制均可）",
+        examples=["00:11:22:33:44:55:66:03"],
+    )
+    bind_paths: Optional[list[Literal["A", "B"]]] = Field(
+        None,
+        description=(
+            "可选：预检通过后要绑定到复核编号的绕开链路；不填则自动绑定全部绕开链路。"
+            "只能从裁决为 BYPASSES 的链路中选择，至少一路。"
+        ),
+        examples=[["A", "B"]],
+    )
+    validity_s: Optional[float] = Field(
+        None, gt=0.1, le=120.0,
+        description="本次预检及后续复核锁定的通告有效期（秒）；留空用服务当前配置",
+        examples=[3.0],
+    )
+
+    @field_validator("target_clock_identity")
+    @classmethod
+    def _check_target(cls, v: str) -> str:
+        return _validate_clock_identity(v)
+
+    @field_validator("bind_paths")
+    @classmethod
+    def _dedup_bind(cls, v: Optional[list[str]]) -> Optional[list[str]]:
+        if v is None:
+            return None
+        if not v:
+            raise ValueError("bind_paths 至少包含一路")
+        return sorted(set(v))
+
+
+class DecommissionVerifyRequest(BaseModel):
+    """检修前凭复核编号复核。"""
+
+    review_id: str = Field(
+        ..., min_length=3, max_length=64,
+        description="停钟预检通过后发放的复核编号（形如 RV-XXXXXXXXXXXX）",
+        examples=["RV-1A2B3C4D5E6F"],
+    )
+
+
+class DemoPathTraceRequest(BaseModel):
+    """样例端设置 Path Trace（下一条 Announce 立即携带并立即触发）。"""
+
+    path_trace: list[str] = Field(
+        ..., min_length=1, max_length=16,
+        description=(
+            "有序 ClockIdentity 列表（主钟 -> … -> 本发送钟）；"
+            "首节点应等于主钟、尾节点应等于发送钟，节点数应等于 stepsRemoved+1"
+        ),
+        examples=[["00:11:22:33:44:55:66:01",
+                   "00:11:22:33:44:55:66:02",
+                   "00:11:22:33:44:55:66:11"]],
+    )
+    steps_removed: Optional[int] = Field(
+        None, ge=0, le=65535,
+        description="可选：显式指定 stepsRemoved；不填按 len(path_trace)-1 自动设置",
+    )
+
+    @field_validator("path_trace")
+    @classmethod
+    def _check_path(cls, v: list[str]) -> list[str]:
+        return [_validate_clock_identity(x) for x in v]
+
+
+class DemoClearPathTraceRequest(BaseModel):
+    """样例端清除 Path Trace（之后发送不带 TLV 的 64 字节 Announce）。"""
+
+    clear: bool = Field(True, description="true=清除 Path Trace TLV")

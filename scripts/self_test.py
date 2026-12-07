@@ -43,6 +43,17 @@ GM_SHARED = "00:11:22:33:44:55:66:01"
 GM_NEW = "00:11:22:33:44:55:66:09"
 GM_TMP = "00:11:22:33:44:55:66:07"
 
+# 停钟预检拓扑（Path Trace 节点）
+BC2 = "00:11:22:33:44:55:66:02"
+BC3 = "00:11:22:33:44:55:66:03"     # 待停边界钟
+BC4 = "00:11:22:33:44:55:66:04"
+SRC_A = "00:11:22:33:44:55:66:11"  # 链路 A 发送钟
+SRC_B = "00:11:22:33:44:55:66:12"  # 链路 B 发送钟
+PATH_A_INIT = [GM_SHARED, BC2, SRC_A]          # A 经 BC2，绕开 BC3
+PATH_B_INIT = [GM_SHARED, BC4, SRC_B]          # B 经 BC4，绕开 BC3
+PATH_A_VIA_BC3 = [GM_SHARED, BC2, BC3, SRC_A]  # A 改道后经过 BC3（主钟不变）
+PATH_B_VIA_BC3 = [GM_SHARED, BC3, SRC_B]       # B 改道后经过 BC3
+
 API_BASE = f"http://127.0.0.1:{API_HTTP}"
 SAMPLE_BASE = f"http://127.0.0.1:{SAMPLE_HTTP}"
 
@@ -218,7 +229,10 @@ def main() -> int:
              "--target-b", "127.0.0.1", "--target-port-b", str(UDP_B),
              "--source-port-a", "13101", "--source-port-b", "13102",
              "--interval", "0.5", "--domain", "0",
-             "--gm-a", GM_SHARED, "--gm-b", GM_SHARED],
+             "--gm-a", GM_SHARED, "--gm-b", GM_SHARED,
+             "--src-clock-a", SRC_A, "--src-clock-b", SRC_B,
+             "--path-a", ",".join(PATH_A_INIT),
+             "--path-b", ",".join(PATH_B_INIT)],
             {},
         )
         procs.append(smp_proc)
@@ -245,9 +259,12 @@ def main() -> int:
             time.sleep(0.5)
         check("/docs Swagger 页面可访问", st == 200 and "swagger" in docs_text.lower(), f"HTTP {st}")
         st, spec = api_get("/openapi.json")
-        check("/openapi.json 含 /api/acceptance 与 demo 路由",
+        check("/openapi.json 含 acceptance、demo 与停钟预检路由",
               st == 200 and "/api/acceptance" in spec.get("paths", {})
-              and "/api/demo/{link}/replay-old" in spec.get("paths", {}),
+              and "/api/demo/{link}/replay-old" in spec.get("paths", {})
+              and "/api/decommission/precheck" in spec.get("paths", {})
+              and "/api/decommission/verify" in spec.get("paths", {})
+              and "/api/demo/{link}/path-trace" in spec.get("paths", {}),
               f"routes={len(spec.get('paths', {}))}")
 
         # 等待两路都收到足够的新序号证据
@@ -278,10 +295,18 @@ def main() -> int:
               snap_a["latest"]["src_port"] == 13101 and snap_b["latest"]["src_port"] == 13102,
               f"A src={snap_a['latest']['src_ip']}:{snap_a['latest']['src_port']} "
               f"B src={snap_b['latest']['src_ip']}:{snap_b['latest']['src_port']}")
-        check("报文确为 PTPv2 Announce（type=0x0B, len=64, seq 递增）",
-              snap_a["latest"]["message_type"] == 11 and snap_a["latest"]["message_length"] == 64
+        check("报文确为 PTPv2 Announce（type=0x0B, version=2, 主体64B+Path Trace TLV, seq 递增）",
+              snap_a["latest"]["message_type"] == 11
+              and snap_a["latest"]["message_length"] >= 64
               and snap_a["latest"]["version"] == 2,
               f"type={snap_a['latest']['message_type']} len={snap_a['latest']['message_length']}")
+        check("两路最新通告均携带可解析的 Path Trace TLV 且首尾/节点数自洽",
+              snap_a["latest"].get("path_trace") == PATH_A_INIT
+              and snap_b["latest"].get("path_trace") == PATH_B_INIT
+              and snap_a["latest"].get("steps_removed") == 2
+              and snap_b["latest"].get("steps_removed") == 2
+              and snap_a["latest"].get("path_trace_error") is None,
+              f"A={snap_a['latest'].get('path_trace')} B={snap_b['latest'].get('path_trace')}")
 
         # --------------------------------------------- S1 已采集证据即时判定
         print("\n[S1] auto 模式优先使用已采集且延续至今的证据 ...")
@@ -513,6 +538,237 @@ def main() -> int:
         http("PUT", f"{API_BASE}/api/settings", {"announce_validity_s": 3.0})
         wait_until(lambda: link_snapshot("B").get("valid_now"), timeout=8, label="B 恢复")
 
+        # ==================================== S6 停钟预检：裁决、编号与绑定规则
+        print("\n[S6] 停钟预检：两路 Path Trace 均绕开待停钟 BC3 ...")
+
+        def wait_path(link: str, path: list[str], timeout: float = 8.0):
+            def _ok():
+                snap = link_snapshot(link)
+                latest = snap.get("latest") or {}
+                return snap if latest.get("path_trace") == path else None
+            return wait_until(_ok, timeout=timeout, label=f"{link} path={path}")
+
+        # 确认初始拓扑已实收
+        check("S6-0 初始 A/B 路径均已实收",
+              wait_path("A", PATH_A_INIT) is not None and wait_path("B", PATH_B_INIT) is not None,
+              f"A={link_snapshot('A')['latest'].get('path_trace')} "
+              f"B={link_snapshot('B')['latest'].get('path_trace')}")
+
+        st, pre = api_post("/api/decommission/precheck",
+                           {"target_clock_identity": BC3})
+        check("S6a 两路绕开 -> 发放复核编号，默认绑定 A+B",
+              st == 200 and pre.get("review_issued") is True
+              and pre.get("verdict") == "BYPASS_AVAILABLE_REVIEW_ISSUED"
+              and sorted(pre.get("bound_paths", [])) == ["A", "B"]
+              and str(pre.get("review_id", "")).startswith("RV-"),
+              f"http={st} verdict={pre.get('verdict')} id={pre.get('review_id')}")
+        check("S6b 逐路裁决为 BYPASSES 且证据字段自洽（首尾/stepsRemoved）",
+              all(pre["links"][p]["verdict"] == "BYPASSES" for p in ("A", "B"))
+              and pre["links"]["A"]["path_trace"] == PATH_A_INIT
+              and pre["links"]["B"]["path_trace"] == PATH_B_INIT,
+              json.dumps({p: pre["links"][p]["verdict"] for p in ("A", "B")}, ensure_ascii=False))
+        rv_dual = pre["review_id"]
+
+        # 立即复核：应放行
+        st, ver = api_post("/api/decommission/verify", {"review_id": rv_dual})
+        check("S6c 绑定两路且均健康 -> ALLOW_DECOMMISSION",
+              st == 200 and ver.get("verdict") == "ALLOW_DECOMMISSION"
+              and sorted(ver.get("healthy_bound_paths", [])) == ["A", "B"],
+              f"http={st} verdict={ver.get('verdict')}")
+
+        # 显式只绑定 A
+        st, pre_a = api_post("/api/decommission/precheck",
+                             {"target_clock_identity": BC3, "bind_paths": ["A"]})
+        check("S6d 显式绑定单路 A -> 编号只绑定 A",
+              st == 200 and pre_a.get("bound_paths") == ["A"],
+              f"http={st} bound={pre_a.get('bound_paths')}")
+
+        # 绑定非绕开链路 -> 422
+        st, bad = api_post("/api/decommission/precheck",
+                           {"target_clock_identity": BC3, "bind_paths": ["A", "B", "X"]})
+        # X 会被 pydantic 422 拦截；再用“把 B 改成经过 BC3 后绑定 B”验证业务 422
+        st0, _ = demo_post("B", "path-trace",
+                           {"path_trace": PATH_B_VIA_BC3, "steps_removed": 2})
+        check("S6e0 样例 B 改走 BC3 的控制成功", st0 == 200, f"http={st0}")
+        wait_path("B", PATH_B_VIA_BC3)
+        st, pre_through = api_post("/api/decommission/precheck",
+                                   {"target_clock_identity": BC3})
+        check("S6e B 经过待停钟 -> PASSES_THROUGH 且 A 仍 BYPASSES，只绑定绕开链路",
+              st == 200 and pre_through["links"]["B"]["verdict"] == "PASSES_THROUGH"
+              and pre_through["links"]["A"]["verdict"] == "BYPASSES"
+              and pre_through.get("bound_paths") == ["A"]
+              and pre_through.get("review_issued") is True,
+              json.dumps({p: pre_through["links"][p]["verdict"] for p in ("A", "B")},
+                         ensure_ascii=False))
+        st, bind_bad = api_post("/api/decommission/precheck",
+                                {"target_clock_identity": BC3, "bind_paths": ["B"]})
+        check("S6f 绑定经过待停钟的 B -> 422 拒绝",
+              st == 422 and "BYPASSES" in json.dumps(bind_bad, ensure_ascii=False),
+              f"http={st} detail={str(bind_bad)[:160]}")
+
+        # 两路都不绕开 -> 不发编号
+        st, _ = demo_post("A", "path-trace",
+                          {"path_trace": [GM_SHARED, BC3, SRC_A], "steps_removed": 2})
+        wait_path("A", [GM_SHARED, BC3, SRC_A])
+        st, pre_none = api_post("/api/decommission/precheck",
+                                {"target_clock_identity": BC3})
+        check("S6g 两路都经过待停钟 -> 不发复核编号",
+              st == 200 and pre_none.get("review_issued") is False
+              and pre_none.get("verdict") == "NO_BYPASS_RECHECK_NOT_ALLOWED"
+              and pre_none.get("review_id") is None,
+              f"verdict={pre_none.get('verdict')}")
+
+        # 新通告缺 Path Trace -> 证据不足
+        st, _ = demo_post("A", "path-trace/clear", {})
+        cleared = wait_until(
+            lambda: (lambda s: s if (s["latest"] or {}).get("path_trace") is None else None)
+            (link_snapshot("A")), timeout=8, label="A 清除 Path Trace")
+        check("S6h0 A 清除 Path Trace 后实收无 TLV 通告", cleared is not None)
+        st, pre_missing = api_post("/api/decommission/precheck",
+                                   {"target_clock_identity": BC3})
+        check("S6h 缺 Path Trace 的一路裁决 INSUFFICIENT_EVIDENCE 且原因码正确",
+              st == 200 and pre_missing["links"]["A"]["verdict"] == "INSUFFICIENT_EVIDENCE"
+              and pre_missing["links"]["A"]["reason_code"] == "missing_path_trace_tlv",
+              json.dumps(pre_missing["links"]["A"], ensure_ascii=False)[:300])
+
+        # 非法 ClockIdentity -> 422
+        st, bad_id = api_post("/api/decommission/precheck",
+                              {"target_clock_identity": "not-a-clock"})
+        check("S6i 非法 ClockIdentity 入参 -> 422", st == 422, f"http={st}")
+        # 不存在的编号复核 -> 404
+        st, not_found = api_post("/api/decommission/verify",
+                                 {"review_id": "RV-000000000000"})
+        check("S6j 不存在的复核编号 -> 404", st == 404, f"http={st}")
+
+        # 恢复初始两路绕开拓扑，供 S7/S8 使用
+        st, _ = demo_post("A", "path-trace",
+                          {"path_trace": PATH_A_INIT})
+        st, _ = demo_post("B", "path-trace",
+                          {"path_trace": PATH_B_INIT})
+        check("S6k 恢复 A/B 初始绕开路径",
+              wait_path("A", PATH_A_INIT) is not None
+              and wait_path("B", PATH_B_INIT) is not None)
+
+        # ========================= S7 同主钟改道再恢复：旧编号作废、新编号放行
+        print("\n[S7] 同主钟改道再恢复：改道永久作废旧编号，恢复后须重新预检 ...")
+        st, pre7 = api_post("/api/decommission/precheck",
+                            {"target_clock_identity": BC3, "bind_paths": ["A"]})
+        check("S7a 预检绑定 A（绕开）并取得编号",
+              st == 200 and pre7.get("review_id"), f"http={st}")
+        rv7 = pre7["review_id"]
+
+        # 同主钟改道：GM 不变，A 的 Path Trace 改为经过 BC3
+        st, _ = demo_post("A", "path-trace",
+                          {"path_trace": PATH_A_VIA_BC3, "steps_removed": 3})
+        check("S7b 改道控制成功（主钟保持不变）", st == 200)
+        rerouted = wait_path("A", PATH_A_VIA_BC3)
+        check("S7c 验收侧实收改道后的 Path Trace（同 GM）",
+              rerouted is not None
+              and rerouted["latest"]["grandmaster_identity"] == GM_SHARED,
+              f"gm={link_snapshot('A')['latest'].get('grandmaster_identity')}")
+        st, ver7 = api_post("/api/decommission/verify", {"review_id": rv7})
+        check("S7d 改道后旧编号复核 -> RECHECK_REQUIRED 且点名 path_rerouted",
+              st == 200 and ver7.get("verdict") == "RECHECK_REQUIRED"
+              and ver7["links"]["A"]["disqualify_code"] == "path_rerouted",
+              json.dumps(ver7.get("links"), ensure_ascii=False)[:300])
+
+        # 恢复原路径：旧编号仍不能用
+        st, _ = demo_post("A", "path-trace", {"path_trace": PATH_A_INIT})
+        check("S7e 恢复原绕开路径控制成功", st == 200 and wait_path("A", PATH_A_INIT) is not None)
+        st, ver7b = api_post("/api/decommission/verify", {"review_id": rv7})
+        check("S7f 路径恢复后旧编号仍 RECHECK_REQUIRED（不可恢复用于旧编号）",
+              ver7b.get("verdict") == "RECHECK_REQUIRED"
+              and ver7b["links"]["A"]["status"] == "DISQUALIFIED",
+              ver7b.get("verdict"))
+
+        # 重新预检 -> 新编号放行
+        st, pre7c = api_post("/api/decommission/precheck",
+                             {"target_clock_identity": BC3, "bind_paths": ["A"]})
+        rv7_new = pre7c.get("review_id")
+        st, ver7c = api_post("/api/decommission/verify", {"review_id": rv7_new})
+        check("S7g 重新预检取得新编号并复核放行",
+              st == 200 and ver7c.get("verdict") == "ALLOW_DECOMMISSION"
+              and ver7c.get("healthy_bound_paths") == ["A"],
+              f"new_id={rv7_new} verdict={ver7c.get('verdict')}")
+        st, listing = api_get("/api/decommission/reviews")
+        check("S7h 编号列表可查且含新旧两个编号的状态",
+              st == 200 and any(r["review_id"] == rv7 for r in listing.get("reviews", []))
+              and any(r["review_id"] == rv7_new for r in listing.get("reviews", [])),
+              f"count={len(listing.get('reviews', []))}")
+
+        # 新通告缺路径同样作废旧编号（规则补充演练）
+        st, pre7d = api_post("/api/decommission/precheck",
+                             {"target_clock_identity": BC3, "bind_paths": ["A"]})
+        rv7d = pre7d["review_id"]
+        demo_post("A", "path-trace/clear", {})
+        wait_until(lambda: (lambda s: s if (s["latest"] or {}).get("path_trace") is None else None)
+                   (link_snapshot("A")), timeout=8, label="A 再次清除 TLV")
+        st, ver7d = api_post("/api/decommission/verify", {"review_id": rv7d})
+        check("S7i 绑定后新通告缺 Path Trace -> 旧编号作废（new_announce_without_path_trace）",
+              ver7d.get("verdict") == "RECHECK_REQUIRED"
+              and ver7d["links"]["A"]["disqualify_code"] == "new_announce_without_path_trace",
+              json.dumps(ver7d.get("links"), ensure_ascii=False)[:240])
+        demo_post("A", "path-trace", {"path_trace": PATH_A_INIT})
+        wait_path("A", PATH_A_INIT)
+
+        # ========================= S8 两路可用后一路失效：另一路仍放行；双失效则重检
+        print("\n[S8] 两路绕开可用后一路失效（通告断档），另一路保活 -> 仍放行 ...")
+        st, _ = http("PUT", f"{API_BASE}/api/settings", {"announce_validity_s": 2.0})
+        check("S8a 前置 validity=2.0s", st == 200)
+        check("S8b 预检前 A/B 均为绕开路径",
+              wait_path("A", PATH_A_INIT) is not None and wait_path("B", PATH_B_INIT) is not None)
+        st, pre8 = api_post("/api/decommission/precheck",
+                            {"target_clock_identity": BC3})
+        rv8 = pre8.get("review_id")
+        check("S8c 预检发放编号并绑定 A+B（沿用 2s 有效期）",
+              st == 200 and sorted(pre8.get("bound_paths", [])) == ["A", "B"]
+              and pre8.get("validity_s_used") == 2.0,
+              f"bound={pre8.get('bound_paths')} ttl={pre8.get('validity_s_used')}")
+
+        # 暂停 B 超过一个有效期 -> B 断档永久失效；A 保持
+        st, _ = demo_post("B", "pause", {"paused": True})
+        check("S8d 暂停 B 成功", st == 200)
+        time.sleep(2.8)  # 超过 2s TTL，sweep 在复核/预检时触发
+        st, ver8 = api_post("/api/decommission/verify", {"review_id": rv8})
+        check("S8e B 断档作废、A 连续有效未变更 -> 仍 ALLOW_DECOMMISSION",
+              st == 200 and ver8.get("verdict") == "ALLOW_DECOMMISSION"
+              and ver8.get("healthy_bound_paths") == ["A"]
+              and ver8["links"]["B"]["status"] == "DISQUALIFIED"
+              and ver8["links"]["B"]["disqualify_code"] == "announce_gap",
+              json.dumps(ver8.get("links"), ensure_ascii=False)[:360])
+
+        # B 恢复发报：旧编号里 B 仍是 DISQUALIFIED
+        st, _ = demo_post("B", "pause", {"paused": False})
+        check("S8f B 恢复发报成功", st == 200 and wait_path("B", PATH_B_INIT) is not None)
+        st, ver8b = api_post("/api/decommission/verify", {"review_id": rv8})
+        check("S8g B 恢复后旧编号中 B 仍 DISQUALIFIED（恢复不能用于旧编号），A 仍健康",
+              ver8b.get("verdict") == "ALLOW_DECOMMISSION"
+              and ver8b["links"]["B"]["status"] == "DISQUALIFIED"
+              and ver8b["links"]["A"]["status"] == "CONTINUOUS_VALID_UNCHANGED",
+              ver8b.get("verdict"))
+
+        # A 也暂停 -> 绑定两路全部失效 -> RECHECK_REQUIRED
+        st, _ = demo_post("A", "pause", {"paused": True})
+        time.sleep(2.8)
+        st, ver8c = api_post("/api/decommission/verify", {"review_id": rv8})
+        check("S8h 绑定链路全部失效 -> RECHECK_REQUIRED，提示重新预检",
+              st == 200 and ver8c.get("verdict") == "RECHECK_REQUIRED"
+              and ver8c.get("healthy_bound_paths") == [],
+              ver8c.get("verdict"))
+        demo_post("A", "pause", {"paused": False})
+        http("PUT", f"{API_BASE}/api/settings", {"announce_validity_s": 3.0})
+        wait_until(lambda: link_snapshot("A").get("valid_now")
+                   and link_snapshot("B").get("valid_now"), timeout=8, label="两路恢复有效")
+        # 重新预检回归绿色
+        st, pre8d = api_post("/api/decommission/precheck",
+                             {"target_clock_identity": BC3})
+        st, ver8d = api_post("/api/decommission/verify",
+                             {"review_id": pre8d["review_id"]})
+        check("S8i 恢复后重新预检+复核回到 ALLOW_DECOMMISSION",
+              ver8d.get("verdict") == "ALLOW_DECOMMISSION"
+              and sorted(ver8d.get("healthy_bound_paths", [])) == ["A", "B"],
+              ver8d.get("verdict"))
+
         # ---------------------------------------------------------- 汇总
         print("\n" + "=" * 78)
         print(f"自测结果：{checks_passed} 通过 / {checks_failed} 失败")
@@ -525,6 +781,11 @@ def main() -> int:
                 "S4_change_timeout": rep4.get("status"),
                 "S5_pause_timeout": rep6.get("status"),
                 "regression_shared": rep5.get("status"),
+                "S6_precheck_dual_bypass": pre.get("verdict"),
+                "S7_reroute_old_review_void": ver7b.get("verdict"),
+                "S7_reroute_reprecheck_allows": ver7c.get("verdict"),
+                "S8_one_link_gap_still_allows": ver8.get("verdict"),
+                "S8_all_bound_fail_recheck": ver8c.get("verdict"),
             },
         }
         (ROOT / "selftest-result.json").write_text(

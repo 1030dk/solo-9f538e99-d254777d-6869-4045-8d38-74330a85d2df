@@ -19,7 +19,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Deque, Optional
+from typing import Any, Callable, Deque, Optional
 
 from .ptp import Announce, PTPParseError, parse_announce, sequence_is_newer
 
@@ -142,6 +142,8 @@ class PathTracker:
         self._ignored: Deque[IgnoredPacket] = deque(maxlen=ignored_ring)
         self._transitions: Deque[Transition] = deque(maxlen=transition_ring)
         self._sources: dict[tuple[str, int], SourceState] = {}
+        # 新序号通告被接受后的监听器（如停钟复核注册表）；在 tracker 锁外回调，避免重入
+        self._record_listeners: list[Callable[[Record], None]] = []
 
         self.started_mono = time.monotonic()
         self.started_wall = iso_wall()
@@ -174,6 +176,7 @@ class PathTracker:
         now_mono = time.monotonic() if now_mono is None else now_mono
         now_wall = iso_wall() if now_wall is None else now_wall
         src_ip, src_port = addr[0], int(addr[1])
+        accepted_record: Optional[Record] = None
 
         with self._lock:
             self.counters["datagrams_total"] += 1
@@ -285,6 +288,19 @@ class PathTracker:
                     None, ann.grandmaster_identity,
                     f"链路 {self.path_id} 重新收到新序号 Announce，有效期恢复",
                 )
+            accepted_record = record
+
+        # 在 tracker 锁外通知监听器（停钟复核注册表等），避免回调重入造成死锁
+        if accepted_record is not None:
+            for listener in list(self._record_listeners):
+                try:
+                    listener(accepted_record)
+                except Exception:  # noqa: BLE001 - 监听器异常不影响接收主流程
+                    pass
+
+    def add_record_listener(self, callback: Callable[[Record], None]) -> None:
+        with self._lock:
+            self._record_listeners.append(callback)
 
     def _add_transition(self, mono: float, wall: str, kind: str, old: Any, new: Any, detail: str) -> None:
         self._transitions.append(

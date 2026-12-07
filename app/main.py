@@ -37,11 +37,22 @@ from .engine import (
     new_session_id,
     now_wall,
 )
+from .pathtrace import (
+    VERDICT_BYPASSES,
+    VERDICT_INSUFFICIENT,
+    VERDICT_PASSES_THROUGH,
+    ReviewRegistry,
+    classify_latest,
+    make_tracker_listener,
+)
 from .receiver import UDPReceiver
 from .schemas import (
     AcceptanceRequest,
+    DecommissionPrecheckRequest,
+    DecommissionVerifyRequest,
     DemoGrandmasterRequest,
     DemoModeRequest,
+    DemoPathTraceRequest,
     DemoPauseRequest,
     DemoReplayRequest,
     SettingsUpdate,
@@ -232,6 +243,12 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         app.state.hub = Hub(trackers)
         app.state.receivers = receivers
         app.state.last_report = None
+        # 停钟复核编号注册表：作为两路 tracker 的监听器在线跟踪绑定链路
+        app.state.review_registry = ReviewRegistry()
+        for pid in ("A", "B"):
+            trackers[pid].add_record_listener(
+                make_tracker_listener(app.state.review_registry, pid)
+            )
         try:
             yield
         finally:
@@ -239,14 +256,16 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 r.stop()
 
     app = FastAPI(
-        title="PTP 双链路冗余验收 API",
+        title="PTP 双链路冗余验收 + 停钟预检 API",
         version=__version__,
         description=(
-            "两路 PTPv2 Announce 经本地 UDP 实收；验收仅在两路于整个稳定观察窗内"
-            "**同域、持续有效、各自主钟 grandmasterIdentity 不变**时，才比对 "
-            "grandmasterIdentity 判定是否共用同一台主钟。同源端口重发与旧序号不覆盖新通告、"
-            "不刷新有效期。配套样例端可暂停/暂扣/换主/重放旧报文，控制面通过 "
-            "`/api/demo/{link}/*` 代理，可直接在本页完成演示。"
+            "两路 PTPv2 Announce 经本地 UDP 实收。**冗余验收**仅在两路于整个稳定观察窗内"
+            "同域、持续有效、各自主钟 grandmasterIdentity 不变时才比对主钟；"
+            "**停钟预检**按两路最新有效 Announce 的 Path Trace TLV 裁决经过/绕开/证据不足，"
+            "至少一路绕开才发放复核编号，复核时绑定路径任一路自预检起连续有效且未变更即放行。"
+            "同源端口重发与旧序号不覆盖新通告、不刷新有效期。配套样例端可暂停/暂扣/换主/"
+            "重放旧报文/设置 Path Trace，控制面通过 `/api/demo/{link}/*` 代理，"
+            "可直接在本页完成演示。"
         ),
         lifespan=lifespan,
     )
@@ -435,6 +454,139 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             raise HTTPException(404, "尚未执行过验收：请先 POST /api/acceptance")
         return report
 
+    # ============================================================== 停钟预检
+    @app.post(
+        "/api/decommission/precheck",
+        tags=["停钟预检"],
+        response_model=None,
+        summary="停钟预检：按两路最新有效 Announce 的 Path Trace 判定经过/绕开/证据不足",
+    )
+    async def decommission_precheck(body: DecommissionPrecheckRequest, request: Request):
+        hub: Hub = request.app.state.hub
+        registry: ReviewRegistry = request.app.state.review_registry
+        validity = body.validity_s or request.app.state.runtime.announce_validity_s
+        target = body.target_clock_identity
+        now_mono = time.monotonic()
+
+        # 顺手落有效期跃迁，并让注册表检测既有绑定的断档
+        for pid in ("A", "B"):
+            hub.get(pid).mark_expiry_if_due(now_mono, validity)
+        registry.sweep_gaps(now_mono)
+
+        link_results: dict[str, dict[str, Any]] = {}
+        latest_records: dict[str, Any] = {}
+        for pid in ("A", "B"):
+            tracker = hub.get(pid)
+            rec = tracker.last_record
+            latest_records[pid] = rec
+            result = classify_latest(rec, now_mono, validity, target)
+            result["listen"] = {"host": tracker.listen_host, "port": tracker.listen_port}
+            link_results[pid] = result
+
+        bypass_paths = [pid for pid in ("A", "B")
+                        if link_results[pid]["verdict"] == VERDICT_BYPASSES]
+        through_paths = [pid for pid in ("A", "B")
+                         if link_results[pid]["verdict"] == VERDICT_PASSES_THROUGH]
+        insufficient_paths = [pid for pid in ("A", "B")
+                              if link_results[pid]["verdict"] == VERDICT_INSUFFICIENT]
+
+        requested_bind = body.bind_paths
+        if requested_bind is not None:
+            illegal = [pid for pid in requested_bind if pid not in bypass_paths]
+            if illegal:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"绑定链路 {illegal} 当前不是有效绕开路径（BYPASSES），不能绑定；"
+                        f"当前绕开链路={bypass_paths or '无'}，"
+                        f"经过链路={through_paths or '无'}，证据不足={insufficient_paths or '无'}"
+                    ),
+                )
+            bind_paths = requested_bind
+        else:
+            bind_paths = bypass_paths
+
+        snapshot = {
+            "generated_at": now_wall(),
+            "target_clock_identity": target,
+            "validity_s_used": validity,
+            "links": link_results,
+            "bypass_paths": bypass_paths,
+            "passes_through_paths": through_paths,
+            "insufficient_evidence_paths": insufficient_paths,
+        }
+
+        if not bind_paths:
+            return {
+                **snapshot,
+                "review_issued": False,
+                "review_id": None,
+                "verdict": "NO_BYPASS_RECHECK_NOT_ALLOWED",
+                "conclusion": (
+                    "两路最新有效 Announce 中不存在绕开待停钟的有效 Path Trace 证据，"
+                    "按规则不发放复核编号；请先补齐/修复路径证据后重新预检。"
+                ),
+            }
+
+        review = registry.create_review(
+            target_clock=target,
+            validity_s=validity,
+            precheck_mono=now_mono,
+            precheck_snapshot=snapshot,
+            records=latest_records,
+            bind_paths=bind_paths,
+        )
+        return {
+            **snapshot,
+            "review_issued": True,
+            "review_id": review.review_id,
+            "bound_paths": bind_paths,
+            "verdict": "BYPASS_AVAILABLE_REVIEW_ISSUED",
+            "conclusion": (
+                f"存在绕开待停钟 {target} 的授时路径 {bind_paths}，已发放复核编号 "
+                f"{review.review_id}；编号沿用本次通告有效期 {validity:g}s，"
+                "检修前请 POST /api/decommission/verify 凭编号复核。"
+            ),
+            "binding_note": (
+                "绑定的每一路自预检起被持续跟踪：通告断档、新通告缺 Path Trace 或改道，"
+                "都会使该路永久不能再用于本编号（恢复也不行）；"
+                "复核时只要绑定路径中仍有一路连续有效且未变更即放行。"
+            ),
+        }
+
+    @app.post(
+        "/api/decommission/verify",
+        tags=["停钟预检"],
+        response_model=None,
+        summary="检修前凭复核编号复核：绑定路径任一路连续有效且未变更即放行",
+    )
+    async def decommission_verify(body: DecommissionVerifyRequest, request: Request):
+        registry: ReviewRegistry = request.app.state.review_registry
+        try:
+            result = registry.verify(body.review_id.strip(), time.monotonic())
+        except KeyError:
+            raise HTTPException(
+                status_code=404,
+                detail=f"复核编号 {body.review_id!r} 不存在：请重新执行停钟预检获取新编号",
+            ) from None
+        return result
+
+    @app.get("/api/decommission/reviews", tags=["停钟预检"],
+             summary="列出全部停钟复核编号及其绑定链路状态")
+    async def list_reviews(request: Request):
+        registry: ReviewRegistry = request.app.state.review_registry
+        registry.sweep_gaps(time.monotonic())
+        return {"generated_at": now_wall(), "reviews": registry.list_reviews()}
+
+    @app.get("/api/decommission/reviews/{review_id}", tags=["停钟预检"],
+             summary="查询单个复核编号详情")
+    async def get_review(review_id: str, request: Request):
+        registry: ReviewRegistry = request.app.state.review_registry
+        review = registry.get(review_id)
+        if review is None:
+            raise HTTPException(404, f"复核编号 {review_id!r} 不存在")
+        return review.to_dict()
+
     # ------------------------------------------------------- 样例端控制代理
     def _demo_base(settings: Settings, link: str) -> str:
         base = settings.demo_control_a_base if link == "A" else settings.demo_control_b_base
@@ -521,6 +673,21 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             raise HTTPException(404, "link 仅支持 A 或 B")
         return _proxy_demo(request.app.state.settings, link, "replay-old",
                            body.model_dump(exclude_none=True))
+
+    @app.post("/api/demo/{link}/path-trace", tags=["样例端控制"],
+              summary="设置样例端 Path Trace TLV（下一条实发 UDP Announce 立即携带）")
+    def demo_path_trace(link: str, body: DemoPathTraceRequest, request: Request):
+        if link not in ("A", "B"):
+            raise HTTPException(404, "link 仅支持 A 或 B")
+        return _proxy_demo(request.app.state.settings, link, "path-trace",
+                           body.model_dump(exclude_none=True))
+
+    @app.post("/api/demo/{link}/path-trace/clear", tags=["样例端控制"],
+              summary="清除样例端 Path Trace（恢复不带 TLV 的定长 Announce）")
+    def demo_path_trace_clear(link: str, request: Request):
+        if link not in ("A", "B"):
+            raise HTTPException(404, "link 仅支持 A 或 B")
+        return _proxy_demo(request.app.state.settings, link, "path-trace/clear", {})
 
     return app
 

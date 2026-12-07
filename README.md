@@ -1,10 +1,16 @@
-# PTP 双链路冗余验收 API（FastAPI + 真实 UDP PTPv2 Announce）
+# PTP 双链路冗余验收 + 停钟预检 API（FastAPI + 真实 UDP PTPv2 Announce/Path Trace TLV）
 
-两条 PTP 授时链路（A/B）可能接到同一台主钟。本项目提供一个 FastAPI 冗余验收服务：
-两路经**本地 UDP 实收标准 PTPv2 Announce**，样例端可**暂停发报、暂扣报文、丢弃、更换主钟、
-从同一源端口重放旧序号报文**；验收时填写**稳定观察时长 D** 与**等待时限 W**，
-只有两路在整个观察窗内**同域（domainNumber）、通告持续有效（TTL 覆盖无缝）、
-各自主钟 grandmasterIdentity 未变**，才按 `grandmasterIdentity` 判定是否共用同一台主钟。
+两条 PTP 授时链路（A/B）可能接到同一台主钟。本项目提供一个 FastAPI 服务，包含两组能力：
+
+1. **冗余验收**：两路经**本地 UDP 实收标准 PTPv2 Announce**，样例端可**暂停发报、暂扣报文、丢弃、更换主钟、
+   从同一源端口重放旧序号报文**；验收时填写**稳定观察时长 D** 与**等待时限 W**，
+   只有两路在整个观察窗内**同域（domainNumber）、通告持续有效（TTL 覆盖无缝）、
+   各自主钟 grandmasterIdentity 未变**，才按 `grandmasterIdentity` 判定是否共用同一台主钟。
+2. **停钟预检/复核**：机房停用一台 PTP 边界钟前，填写待停钟 `ClockIdentity`，
+   按两路**最新有效 Announce 的 Path Trace TLV（tlvType=0x0008）**逐路裁决
+   **经过（PASSES_THROUGH）/ 绕开（BYPASSES）/ 证据不足（INSUFFICIENT_EVIDENCE）**；
+   至少一路绕开才发放**复核编号**，检修前凭编号复核，绑定路径任一路自预检起
+   **连续有效且未变更**才放行。样例端可设置 Path Trace 并**实发带 TLV 的 UDP Announce**。
 
 - 验收 API 文档（Swagger）：`http://localhost:8000/docs`
 - 样例 A 控制文档：`http://localhost:8081/docs`（Compose）
@@ -44,24 +50,27 @@
 ```
 .
 ├── app/                     # 验收 API
-│   ├── ptp.py               # PTPv2 Announce 解析/构造、ClockIdentity、序号新旧判定
+│   ├── ptp.py               # PTPv2 Announce 解析/构造、ClockIdentity、序号新旧、Path Trace TLV(0x0008)
+│   ├── pathtrace.py         # 停钟预检：路径证据校验（首尾/stepsRemoved/重复节点）+ 复核编号注册表
 │   ├── settings.py          # 环境变量配置 + 运行时有效期
-│   ├── store.py             # PathTracker/Hub：源端点序号护栏、证据环、跃迁、TTL 状态
+│   ├── store.py             # PathTracker/Hub：源端点序号护栏、证据环、跃迁、TTL、记录监听器
 │   ├── receiver.py          # 每路一个 UDP socket + 接收线程
 │   ├── engine.py            # 观察窗闸门评估（同域/主钟不变/有效期覆盖）与裁决
-│   ├── schemas.py           # 请求模型（D、W、mode、validity…）
-│   └── main.py              # FastAPI 路由、验收轮询循环、样例控制代理
+│   ├── schemas.py           # 请求模型（D、W、mode、validity、停钟预检、Path Trace 控制…）
+│   └── main.py              # FastAPI 路由、验收轮询循环、停钟预检/复核、样例控制代理
 ├── sample/
-│   ├── endpoint.py          # 样例 Announce 发送端（running/paused/holding/dropping + 换主 + 旧报文注入）
-│   └── simulator.py         # 样例控制 FastAPI + CLI（--link A|B 或 --both）
-├── tests/                   # 16 个 unittest（线格式/序号/tracker 防护/窗口引擎/样例端延迟旧报）
+│   ├── endpoint.py          # 样例 Announce 发送端（running/paused/holding/dropping + 换主 + 旧报文 + Path Trace 改道）
+│   └── simulator.py         # 样例控制 FastAPI + CLI（--link A|B 或 --both，含 --path/--src-clock）
+├── tests/                   # 45 个 unittest（线格式/TLV/序号/tracker/窗口引擎/预检裁决/复核注册表/样例端实发）
 ├── scripts/
-│   ├── self_test.py         # 端到端自测：真实拉起进程 + 45 项断言（换主/旧报文晚到/暂扣/暂停…）
-│   ├── demo.sh              # 对着 Compose/本地栈的命令行演示流程
+│   ├── self_test.py         # 端到端自测：真实拉起进程 + 78 项断言（含改道再恢复、两路可用后一路失效）
+│   ├── demo.sh              # 冗余验收命令行演示流程
+│   ├── demo_decommission.sh # 停钟预检命令行演示（同主钟改道再恢复 / 一路失效）
 │   └── run_local.sh         # 无 Docker 时一键本地启动（自动选用 .venv）
 ├── docs/
-│   ├── selftest-transcript.txt   # 最近一次 45/0 自测完整输出
-│   └── demo-verdict-summary.txt  # demo.sh 关键裁决摘录
+│   ├── selftest-transcript.txt          # 最近一次 78/0 自测完整输出
+│   ├── demo-decommission-transcript.txt # 停钟预检演示完整请求/响应
+│   └── demo-verdict-summary.txt         # demo.sh 关键裁决摘录
 ├── Dockerfile
 ├── docker-compose.yml
 ├── requirements.txt
@@ -84,9 +93,17 @@ docker compose up --build
 | UDP 实收 | `localhost:32001/udp`、`localhost:32002/udp` | 也可用宿主机工具直接向这两个端口发 Announce |
 
 Compose 中两个样例端初始使用**相同** `grandmasterIdentity=00:11:22:33:44:55:66:01`、
-同域 `0`、1s 周期；API 启动后持续采集，因此打开 `/docs` 直接发一次
+同域 `0`、1s 周期；每条 Announce 实发 **64 字节主体 + Path Trace TLV**：
+
+| 链路 | 发送钟 sourceClockIdentity | 初始 Path Trace（主钟 → … → 发送钟） | 对 BC3 的关系 |
+|---|---|---|---|
+| A | `...:66:11` | `...:66:01 → ...:66:02 → ...:66:11` | 绕开待停钟 `...:66:03` |
+| B | `...:66:12` | `...:66:01 → ...:66:04 → ...:66:12` | 绕开待停钟 `...:66:03` |
+
+API 启动后持续采集，因此打开 `/docs` 直接发一次
 `POST /api/acceptance`（`mode=auto, stable_duration_s=5, wait_timeout_s=20`）
-会用已采集证据秒回 `PASS_SHARED_MASTER`。
+会用已采集证据秒回 `PASS_SHARED_MASTER`；发一次
+`POST /api/decommission/precheck`（待停钟 `...:66:03`）会两路裁决 `BYPASSES` 并发放复核编号。
 
 停止：`docker compose down`（加 `-v` 不影响，证据只在内存）。
 
@@ -161,6 +178,70 @@ DEMO_CONTROL_A_BASE=http://127.0.0.1:8081 DEMO_CONTROL_B_BASE=http://127.0.0.1:8
 辅助接口：`GET /health`、`GET/PUT /api/settings`、`GET /api/links`、
 `GET /api/links/{A|B}`、`GET /api/links/{path}/evidence`、`GET /api/acceptance/last`。
 
+## 5A. 停钟预检与复核接口（Path Trace TLV）
+
+Path Trace TLV 按 IEEE 1588-2008 14.3 编解码：`tlvType=0x0008`（PATH_TRACE）、
+`lengthField` 为字节数、value 为有序 `ClockIdentity` 序列（主钟 → … → 本发送钟）。
+解析器对 TLV 截断、长度非 8 倍数、重复 PATH_TRACE TLV 都会标记 `path_trace_error`；
+无法识别的其他 TLV 类型跳过，不影响 Announce 主体与 Path Trace 验收。
+
+### `POST /api/decommission/precheck` —— 停钟预检
+
+请求体：
+
+```json
+{
+  "target_clock_identity": "00:11:22:33:44:55:66:03",
+  "bind_paths": ["A", "B"],
+  "validity_s": 3.0
+}
+```
+
+- `target_clock_identity`（必填）：待停用边界钟；`bind_paths` 可选，不填自动绑定全部绕开链路；
+  `validity_s` 可选，留空用服务当前有效期，**该值会被编号锁定并用于后续复核**。
+- 逐路取**最新且仍在有效期内**的 Announce，先做路径证据校验（任一不过即证据不足，不能作证）：
+  1. 必须携带可解析的 Path Trace TLV；
+  2. **路径首节点 = 报文 grandmasterIdentity（主钟）**；
+  3. **路径尾节点 = 报文 sourceClockIdentity（发送钟）**；
+  4. **节点数 = stepsRemoved + 1**；
+  5. **出现重复节点的路径不能作证**。
+- 证据有效后按待停钟裁决：路径含待停钟 → `PASSES_THROUGH`（经过）；
+  不含 → `BYPASSES`（绕开）。无证据/过期/校验失败 → `INSUFFICIENT_EVIDENCE`（带原因码）。
+- **至少一路绕开才发放复核编号**（`RV-` 前缀 12 位 hex）；两路都绕开时可绑定任一路或两路，
+  回包 `bound_paths` 列出绑定链路；请求绑定非绕开链路返回 422；无绕开路径时
+  `review_issued=false`、不发编号。
+
+### `POST /api/decommission/verify` —— 检修前凭编号复核
+
+```json
+{ "review_id": "RV-1A2B3C4D5E6F" }
+```
+
+- 编号在创建时**沿用预检时的通告有效期**（之后改 `PUT /api/settings` 不影响旧编号）；
+- 绑定的每一路自预检时刻起被在线跟踪，发生以下任一情况即**永久标记该路不可再用于本编号，
+  恢复也不行**：通告断档（超过锁定 TTL 没有新序号 Announce，`announce_gap`）、
+  新通告缺 Path Trace/TLV 异常（`new_announce_without_path_trace`）、
+  改道即有序路径与绑定时不同（`path_rerouted`）；
+- 复核时绑定路径中**只要有一路自预检起连续有效且未变更** →
+  `ALLOW_DECOMMISSION`；全部失效 → `RECHECK_REQUIRED`，提示重新预检；
+  编号不存在 → 404。
+- 辅助接口：`GET /api/decommission/reviews`（全部编号及绑定状态）、
+  `GET /api/decommission/reviews/{review_id}`（单号详情）。
+
+## 5B. 样例端 Path Trace 控制（实发带 TLV 的 UDP Announce）
+
+```bash
+# 设置 A 路 Path Trace（下一条立即生效并触发发送；steps_removed 默认按节点数-1自动设置）
+curl -X POST localhost:8000/api/demo/A/path-trace -d '{
+  "path_trace": ["00:11:22:33:44:55:66:01",
+                 "00:11:22:33:44:55:66:02",
+                 "00:11:22:33:44:55:66:11"]}'
+# 显式制造 stepsRemoved 与节点数不一致（验证预检会判证据不足）
+curl -X POST localhost:8000/api/demo/A/path-trace -d '{"path_trace":[...],"steps_removed":9}'
+# 清除 TLV：之后发送不带 Path Trace 的 64 字节定长 Announce（验证“新通告缺路径”作废规则）
+curl -X POST localhost:8000/api/demo/A/path-trace/clear
+```
+
 ### 判定闸门（引擎如何算“整个观察期”）
 
 对窗口 `[w0, w1]`（轮询时 `w1=now, w0=now-D`），每路取 `w0` 之前最新一条通告作为锚点
@@ -195,6 +276,9 @@ curl -X POST localhost:8000/api/demo/A/grandmaster \
 # 同一源端口注入旧序号（sequence=1）或当前最新序号（=同源重发），可带 delay_s 模拟晚到
 curl -X POST localhost:8000/api/demo/A/replay-old -d '{"sequence":1}'
 curl -X POST localhost:8000/api/demo/A/replay-old -d '{"sequence":65535,"delay_s":2}'
+# 设置/清除 Path Trace TLV（详见 5B 节）
+curl -X POST localhost:8000/api/demo/A/path-trace -d '{"path_trace":["...:66:01","...:66:11"]}'
+curl -X POST localhost:8000/api/demo/A/path-trace/clear
 curl localhost:8000/api/demo/A/state
 ```
 
@@ -209,17 +293,22 @@ curl localhost:8000/api/demo/A/state
 ## 7. 一键演示脚本与自测
 
 ```bash
-bash scripts/demo.sh http://localhost:8000   # 对着 Compose 栈走完整剧情
-.venv/bin/python scripts/self_test.py        # 自动拉起 API+样例进程并跑 45 项断言
+bash scripts/demo.sh http://localhost:8000               # 冗余验收剧情
+bash scripts/demo_decommission.sh http://localhost:8000  # 停钟预检剧情（改道再恢复 / 一路失效）
+.venv/bin/python scripts/self_test.py                    # 自动拉起 API+样例进程并跑 78 项断言
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
 `scripts/self_test.py` 会用临时高端口真实启动两个子进程（真实 UDP socket），
 覆盖：/docs 与 OpenAPI、两路实收解析、collected 秒回 SHARED、旧序号/重发拒绝计数、
 旧报文风暴下 TTL 到期且 latest 不被覆盖、hold/flush 与 drop、**验收途中换主→
-PASS_DIFFERENT 且报告带换主轨迹（实测 3.01s）**、**换主后稳定时长不足→4.00s 准时
-TIMEOUT 并点名主钟变化**、暂停一路→6.0s TIMEOUT 并点名 B 的有效期断档、恢复后回归 SHARED。
-最近一次运行结果：**45 通过 / 0 失败**，完整输出见 `docs/selftest-transcript.txt`。
+PASS_DIFFERENT 且报告带换主轨迹（实测 3.2s）**、**换主后稳定时长不足→4.00s 准时
+TIMEOUT 并点名主钟变化**、暂停一路→6.0s TIMEOUT 并点名 B 的有效期断档、恢复后回归 SHARED，
+以及停钟预检 S6–S8：两路绕开发号/经过不绑定/422/404/缺 TLV 证据不足、
+**同主钟改道再恢复（旧编号 path_rerouted 永久作废、重新预检放行）**、
+**两路可用后一路通告断档（另一路保活仍放行、双断则 RECHECK_REQUIRED）**。
+最近一次运行结果：**78 通过 / 0 失败**，完整输出见 `docs/selftest-transcript.txt`；
+停钟预检演示的完整请求/响应见 `docs/demo-decommission-transcript.txt`。
 
 ## 8. 配置项（环境变量）
 
@@ -235,7 +324,8 @@ TIMEOUT 并点名主钟变化**、暂停一路→6.0s TIMEOUT 并点名 B 的有
 
 - 证据保存在进程内存（环形缓冲），API 重启后历史证据清空；这正是“服务启动以来已采集”
   的语义。需要长期留存可后续接 SQLite/对象存储（见 DELIVERY 待补项）。
-- 本项目解析的是 Announce（0x0B）固定 64 字节主体；Announce 后若带 Path Trace 等 TLV
-  会被忽略（不影响 64 字节定长字段解析与验收）。
+- 本项目解析的是 Announce（0x0B）64 字节固定主体及其后的 TLV 扩展；当前实现
+  PATH_TRACE（0x0008）的完整校验并用于停钟预检，其余 TLV 类型跳过不影响主体解析。
+  TLV 结构异常（截断/长度错误/重复 PATH_TRACE）不会丢弃报文主体，但该通告的路径不能作证。
 - 实验室用单播 UDP + 独立端口承载两路；标准 PTP 多播 `224.0.1.129:320` / 端口 320
   可通过改 bind 配置与样例目标接入，但同机两路共用 320 需要 SO_REUSEPORT/多 IP 规划。

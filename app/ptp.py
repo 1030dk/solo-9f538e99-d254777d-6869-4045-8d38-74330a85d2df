@@ -19,6 +19,10 @@ PTP_MSG_ANNOUNCE = 0x0B
 PTP_VERSION_PTPV2 = 2
 ANNOUNCE_WIRE_LENGTH = 64
 
+# TLV（IEEE 1588-2008 14.3）：tlvType UInteger16 + lengthField UInteger16 + value
+TLV_HEADER_LENGTH = 4
+TLV_TYPE_PATH_TRACE = 0x0008          # 1588-2008 表 52：PATH_TRACE
+
 # 头部 / Announce 字段偏移（字节）
 OFF_TSMT = 0
 OFF_VER = 1
@@ -131,9 +135,63 @@ class Announce:
     steps_removed: int
     time_source: int
     packet_hex: str
+    # 64 字节定长主体之后的 TLV 扩展（停钟预检使用 Path Trace TLV）
+    tlv_count: int = 0
+    path_trace: Optional[tuple[str, ...]] = None     # PATH_TRACE TLV 中的 ClockIdentity 有序元组
+    path_trace_error: Optional[str] = None            # PATH_TRACE TLV 结构异常的原因码（解析仍返回主体）
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        if self.path_trace is not None:
+            d["path_trace"] = list(self.path_trace)
+        return d
+
+
+def parse_tlvs(data: bytes, offset: int) -> tuple[Optional[tuple[str, ...]], Optional[str], int]:
+    """
+    从 Announce 64 字节定长主体之后解析 TLV 序列。
+
+    返回 (path_trace, path_trace_error, tlv_count)：
+      - 只识别 PATH_TRACE(0x0008)；其余 TLV 类型跳过（不影响 Path Trace 验收）；
+      - TLV 头或 value 被截断 -> path_trace_error="tlv_truncated"，停止解析；
+      - PATH_TRACE value 长度不是 8 的倍数 -> "bad_path_trace_length"；
+      - 出现两个 PATH_TRACE TLV -> "duplicate_path_trace_tlv"（证据只认唯一一条）。
+    """
+    path_trace: Optional[list[str]] = None
+    error: Optional[str] = None
+    tlv_count = 0
+    pos = offset
+    total = len(data)
+    while pos < total:
+        if total - pos < TLV_HEADER_LENGTH:
+            error = "tlv_truncated"
+            break
+        tlv_type, tlv_len = struct.unpack_from(">HH", data, pos)
+        pos += TLV_HEADER_LENGTH
+        if total - pos < tlv_len:
+            error = "tlv_truncated"
+            break
+        tlv_count += 1
+        if tlv_type == TLV_TYPE_PATH_TRACE:
+            if tlv_len == 0 or tlv_len % CLOCK_IDENTITY_LEN != 0:
+                error = "bad_path_trace_length"
+            elif path_trace is not None:
+                error = "duplicate_path_trace_tlv"
+            else:
+                path_trace = [
+                    format_clock_identity(bytes(data[pos + i:pos + i + CLOCK_IDENTITY_LEN]))
+                    for i in range(0, tlv_len, CLOCK_IDENTITY_LEN)
+                ]
+        pos += tlv_len
+    return (tuple(path_trace) if path_trace is not None else None), error, tlv_count
+
+
+def build_path_trace_tlv(path: list[str] | tuple[str, ...]) -> bytes:
+    """按 1588-2008 14.3.4 构造 PATH_TRACE TLV：tlvType=0x0008，value 为有序 ClockIdentity 序列。"""
+    if not path:
+        raise ValueError("path trace 至少要包含一个 ClockIdentity")
+    value = b"".join(parse_clock_identity(cid) for cid in path)
+    return struct.pack(">HH", TLV_TYPE_PATH_TRACE, len(value)) + value
 
 
 def parse_announce(data: bytes) -> Announce:
@@ -181,6 +239,10 @@ def parse_announce(data: bytes) -> Announce:
     except struct.error as exc:  # pragma: no cover - 长度已先校验
         raise PTPParseError("parse_error", f"struct decode failed: {exc}") from exc
 
+    # 64 字节定长主体之后的 TLV（PATH_TRACE 等）；TLV 异常不推翻主体解析，
+    # 由停钟预检按“新通告缺/坏路径”处理。
+    path_trace, path_trace_error, tlv_count = parse_tlvs(data, ANNOUNCE_WIRE_LENGTH)
+
     return Announce(
         message_type=message_type,
         version=version,
@@ -204,7 +266,10 @@ def parse_announce(data: bytes) -> Announce:
         grandmaster_identity=format_clock_identity(gm_raw),
         steps_removed=steps_removed,
         time_source=data[OFF_TIME_SOURCE],
-        packet_hex=data[:ANNOUNCE_WIRE_LENGTH].hex(),
+        packet_hex=bytes(data).hex(),
+        tlv_count=tlv_count,
+        path_trace=path_trace,
+        path_trace_error=path_trace_error,
     )
 
 
@@ -229,8 +294,14 @@ def build_announce(
     origin_seconds: Optional[int] = None,
     origin_nanoseconds: int = 0,
     transport_specific: int = 0,
+    path_trace: Optional[list[str] | tuple[str, ...]] = None,
 ) -> bytes:
-    """构造一条标准 64 字节 PTPv2 Announce（大端）。样例端与测试共用。"""
+    """构造一条标准 PTPv2 Announce（大端）。
+
+    不传 path_trace 时为 64 字节定长主体；传入 ClockIdentity 序列时追加
+    PATH_TRACE TLV（tlvType=0x0008），messageLength 覆盖整个报文。
+    样例端与测试共用。
+    """
     if not 0 <= sequence_id <= 0xFFFF:
         raise ValueError("sequence_id must be uint16")
     gm_raw = parse_clock_identity(grandmaster_identity)
@@ -240,10 +311,12 @@ def build_announce(
     if origin_seconds is None:
         origin_seconds = int(datetime.now(timezone.utc).timestamp())
 
+    tlv = build_path_trace_tlv(path_trace) if path_trace else b""
+
     buf = bytearray(ANNOUNCE_WIRE_LENGTH)
     buf[OFF_TSMT] = ((transport_specific & 0x0F) << 4) | PTP_MSG_ANNOUNCE
     buf[OFF_VER] = (0 << 4) | PTP_VERSION_PTPV2  # minorVersionPTP=0 (1588-2008)
-    struct.pack_into(">H", buf, OFF_MESSAGE_LENGTH, ANNOUNCE_WIRE_LENGTH)
+    struct.pack_into(">H", buf, OFF_MESSAGE_LENGTH, ANNOUNCE_WIRE_LENGTH + len(tlv))
     buf[OFF_DOMAIN] = domain_number & 0xFF
     # OFF_RESERVED = 5 already zero
     struct.pack_into(">H", buf, OFF_FLAG_FIELD, flag_field & 0xFFFF)
@@ -268,4 +341,6 @@ def build_announce(
     buf[OFF_GRANDMASTER_IDENTITY:OFF_GRANDMASTER_IDENTITY + 8] = gm_raw
     struct.pack_into(">H", buf, OFF_STEPS_REMOVED, steps_removed & 0xFFFF)
     buf[OFF_TIME_SOURCE] = time_source & 0xFF
+    if tlv:
+        buf.extend(tlv)
     return bytes(buf)

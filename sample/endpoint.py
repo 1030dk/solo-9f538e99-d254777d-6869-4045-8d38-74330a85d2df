@@ -45,6 +45,8 @@ class EndpointConfig:
     clock_accuracy: int = 0xFE
     time_source: int = 0xA0
     log_message_interval: int = 0
+    # 初始 Path Trace（有序 ClockIdentity：主钟 -> … -> 本发送钟）；为空则不发 TLV
+    path_trace: Optional[list[str]] = None
 
 
 class PTPAnnounceEndpoint:
@@ -76,6 +78,9 @@ class PTPAnnounceEndpoint:
             "clock_accuracy": cfg.clock_accuracy,
             "time_source": cfg.time_source,
         }
+        # Path Trace（None=不携带 TLV）；steps_removed 默认自动取 len(path)-1
+        self._path_trace: Optional[list[str]] = list(cfg.path_trace) if cfg.path_trace else None
+        self._steps_removed_override: Optional[int] = None
 
         self._held: Deque[bytes] = deque()
         self._control_log: Deque[dict[str, Any]] = deque(maxlen=50)
@@ -117,6 +122,12 @@ class PTPAnnounceEndpoint:
 
     # ---------------------------------------------------------------- 发送原语
     def _build(self, seq: int, gm: Optional[str] = None) -> bytes:
+        if self._path_trace:
+            steps = (self._steps_removed_override
+                     if self._steps_removed_override is not None
+                     else len(self._path_trace) - 1)
+        else:
+            steps = self._steps_removed_override or 0
         return build_announce(
             sequence_id=seq,
             domain_number=self.cfg.domain_number,
@@ -128,6 +139,8 @@ class PTPAnnounceEndpoint:
             clock_accuracy=self._quality["clock_accuracy"],
             time_source=self._quality["time_source"],
             log_message_interval=self.cfg.log_message_interval,
+            steps_removed=steps,
+            path_trace=list(self._path_trace) if self._path_trace else None,
         )
 
     def _send_now(self, packet: bytes) -> None:
@@ -265,6 +278,43 @@ class PTPAnnounceEndpoint:
             _do_send()
         return {"injected": record, "counters": dict(self.counters), "state": self.snapshot()}
 
+    # ---------------------------------------------------------- Path Trace 控制
+    def set_path_trace(
+        self,
+        path_trace: list[str],
+        steps_removed: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """设置后续 Announce 携带的 Path Trace TLV；下一条立即生效并触发发送。"""
+        if not path_trace:
+            raise ValueError("path_trace 至少包含一个 ClockIdentity")
+        normalized: list[str] = []
+        for cid in path_trace:
+            parse_clock_identity(cid)  # 逐个校验，非法直接 400
+            normalized.append(":".join(f"{b:02x}" for b in parse_clock_identity(cid)))
+        with self._lock:
+            old = list(self._path_trace) if self._path_trace else None
+            self._path_trace = normalized
+            if steps_removed is not None:
+                self._steps_removed_override = int(steps_removed)
+            else:
+                # 路径长度变化时自动对齐 stepsRemoved=len-1，保持默认自洽
+                self._steps_removed_override = None
+            new_path = list(self._path_trace)
+        self._log("path_trace_change", f"Path Trace {old} -> {new_path}",
+                  old_path_trace=old, new_path_trace=new_path,
+                  steps_removed=self._steps_removed_override or len(new_path) - 1)
+        self._kick.set()
+        return self.snapshot()
+
+    def clear_path_trace(self) -> dict[str, Any]:
+        """清除 Path Trace：之后发送不带 TLV 的 64 字节定长 Announce。"""
+        with self._lock:
+            old = list(self._path_trace) if self._path_trace else None
+            self._path_trace = None
+        self._log("path_trace_clear", f"清除 Path Trace TLV（旧值 {old}）", old_path_trace=old)
+        self._kick.set()
+        return self.snapshot()
+
     # ---------------------------------------------------------------- 状态
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -277,6 +327,11 @@ class PTPAnnounceEndpoint:
                 "mode": self.mode,
                 "grandmaster_identity": self._gm,
                 "source_clock_identity": self.source_clock_identity,
+                "path_trace": list(self._path_trace) if self._path_trace else None,
+                "steps_removed": (
+                    (self._steps_removed_override if self._steps_removed_override is not None
+                     else (len(self._path_trace) - 1 if self._path_trace else 0))
+                ),
                 "quality": dict(self._quality),
                 "last_assigned_sequence_id": self._seq if self._seq else None,
                 "last_sent_sequence_id": self._last_sent_seq,

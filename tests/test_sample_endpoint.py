@@ -1,6 +1,7 @@
 """
 样例端真实 UDP 行为测试：周期 Announce + 延迟旧报文从同一源端口晚到，
-端到端经过 UDPReceiver -> PathTracker 的序号防护。
+端到端经过 UDPReceiver -> PathTracker 的序号防护；以及 Path Trace TLV 的
+实发、动态改道与清除。
 """
 
 import os
@@ -10,9 +11,14 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from app.ptp import parse_announce  # noqa: E402
 from app.receiver import UDPReceiver  # noqa: E402
 from app.store import PathTracker  # noqa: E402
 from sample.endpoint import EndpointConfig, PTPAnnounceEndpoint  # noqa: E402
+
+GM = "00:11:22:33:44:55:66:01"
+BC2 = "00:11:22:33:44:55:66:02"
+SRC = "00:11:22:33:44:55:66:11"
 
 
 class DelayedOldPacketTests(unittest.TestCase):
@@ -65,6 +71,103 @@ class DelayedOldPacketTests(unittest.TestCase):
             if ep is not None:
                 ep.stop()
             receiver.stop()
+
+
+class PathTraceEndpointTests(unittest.TestCase):
+    def _start(self, initial_path=None):
+        tracker = PathTracker("A", "127.0.0.1", 0)
+        receiver = UDPReceiver("A", "127.0.0.1", 0, tracker)
+        receiver.start()
+        cfg = EndpointConfig(
+            link_id="A", target_host="127.0.0.1", target_port=receiver.bound_port,
+            bind_host="127.0.0.1", source_port=0, interval_s=0.15,
+            grandmaster_identity=GM, source_clock_identity=SRC,
+            path_trace=initial_path,
+        )
+        ep = PTPAnnounceEndpoint(cfg)
+        ep.start()
+        return tracker, receiver, ep
+
+    def test_initial_path_trace_sent_over_real_udp(self):
+        path = [GM, BC2, SRC]
+        tracker, receiver, ep = None, None, None
+        try:
+            tracker, receiver, ep = self._start(initial_path=path)
+            time.sleep(0.5)
+            self.assertIsNotNone(tracker.last_record)
+            ann = tracker.last_record.announce
+            self.assertEqual(list(ann.path_trace), path)
+            self.assertEqual(ann.steps_removed, 2)
+            self.assertEqual(ann.message_length, 64 + 4 + 24)
+            self.assertIsNone(ann.path_trace_error)
+        finally:
+            if ep is not None:
+                ep.stop()
+            if receiver is not None:
+                receiver.stop()
+
+    def test_dynamic_reroute_and_clear(self):
+        tracker, receiver, ep = None, None, None
+        try:
+            tracker, receiver, ep = self._start(initial_path=[GM, SRC])
+            time.sleep(0.4)
+            seq_before = tracker.last_record.announce.sequence_id
+            self.assertEqual(list(tracker.last_record.announce.path_trace), [GM, SRC])
+
+            # 改道：新路径多一台边界钟
+            new_path = [GM, BC2, SRC]
+            ep.set_path_trace(new_path)
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                ann = tracker.last_record.announce
+                if ann.sequence_id > seq_before and ann.path_trace and list(ann.path_trace) == new_path:
+                    break
+                time.sleep(0.05)
+            ann = tracker.last_record.announce
+            self.assertEqual(list(ann.path_trace), new_path)
+            self.assertEqual(ann.steps_removed, 2)
+
+            # 清除 TLV：回到 64 字节定长
+            seq_now = ann.sequence_id
+            ep.clear_path_trace()
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                ann = tracker.last_record.announce
+                if ann.sequence_id > seq_now and ann.path_trace is None:
+                    break
+                time.sleep(0.05)
+            ann = tracker.last_record.announce
+            self.assertIsNone(ann.path_trace)
+            self.assertEqual(ann.message_length, 64)
+            # 清除后再设置仍可恢复
+            ep.set_path_trace([GM, SRC])
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                ann = tracker.last_record.announce
+                if ann.path_trace == (GM, SRC):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(tracker.last_record.announce.path_trace, (GM, SRC))
+        finally:
+            if ep is not None:
+                ep.stop()
+            if receiver is not None:
+                receiver.stop()
+
+    def test_explicit_steps_removed_override(self):
+        tracker, receiver, ep = None, None, None
+        try:
+            tracker, receiver, ep = self._start()
+            ep.set_path_trace([GM, BC2, SRC], steps_removed=9)
+            time.sleep(0.4)
+            ann = tracker.last_record.announce
+            self.assertEqual(list(ann.path_trace), [GM, BC2, SRC])
+            self.assertEqual(ann.steps_removed, 9)
+        finally:
+            if ep is not None:
+                ep.stop()
+            if receiver is not None:
+                receiver.stop()
 
 
 if __name__ == "__main__":

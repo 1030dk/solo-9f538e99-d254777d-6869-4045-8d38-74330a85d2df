@@ -24,7 +24,13 @@ import uvicorn
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import RedirectResponse
 
-from app.schemas import DemoGrandmasterRequest, DemoModeRequest, DemoPauseRequest, DemoReplayRequest
+from app.schemas import (
+    DemoGrandmasterRequest,
+    DemoModeRequest,
+    DemoPauseRequest,
+    DemoPathTraceRequest,
+    DemoReplayRequest,
+)
 from sample.endpoint import EndpointConfig, PTPAnnounceEndpoint
 
 
@@ -112,6 +118,20 @@ def create_control_app(endpoints: dict[str, PTPAnnounceEndpoint]) -> FastAPI:
         )
         return {"ok": True, **result}
 
+    @app.post("/control/{link}/path-trace", tags=["控制"],
+              summary="设置 Path Trace TLV（下一条 Announce 立即携带并触发）")
+    def set_path_trace(link: str, body: DemoPathTraceRequest):
+        try:
+            state = _ep(link).set_path_trace(body.path_trace, body.steps_removed)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return {"ok": True, "state": state}
+
+    @app.post("/control/{link}/path-trace/clear", tags=["控制"],
+              summary="清除 Path Trace（之后发送不带 TLV 的定长 Announce）")
+    def clear_path_trace(link: str):
+        return {"ok": True, "state": _ep(link).clear_path_trace()}
+
     return app
 
 
@@ -121,6 +141,10 @@ def _add_common(p: argparse.ArgumentParser) -> None:
     p.add_argument("--bind-host", default="0.0.0.0", help="样例 UDP socket 绑定地址")
     p.add_argument("--interval", type=float, default=1.0, help="Announce 周期秒数")
     p.add_argument("--domain", type=int, default=0)
+    p.add_argument("--src-clock", default=None,
+                   help="单链路模式发送钟 sourceClockIdentity；默认与主钟相同")
+    p.add_argument("--path", default="",
+                   help="单链路模式初始 Path Trace，逗号分隔的 ClockIdentity（主钟->…->发送钟）")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -144,7 +168,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--source-port-b", type=int, default=13102)
     p.add_argument("--gm-a", default="00:11:22:33:44:55:66:01")
     p.add_argument("--gm-b", default="00:11:22:33:44:55:66:01")
+    p.add_argument("--src-clock-a", default="00:11:22:33:44:55:66:11",
+                   help="链路 A 发送钟 sourceClockIdentity（Path Trace 尾节点）")
+    p.add_argument("--src-clock-b", default="00:11:22:33:44:55:66:12",
+                   help="链路 B 发送钟 sourceClockIdentity（Path Trace 尾节点）")
+    p.add_argument("--path-a", default="",
+                   help="链路 A 初始 Path Trace，逗号分隔的 ClockIdentity（主钟->…->发送钟）")
+    p.add_argument("--path-b", default="",
+                   help="链路 B 初始 Path Trace，逗号分隔的 ClockIdentity")
     return p
+
+
+def _parse_path_arg(raw: str) -> list[str] | None:
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    return [part.strip() for part in raw.split(",") if part.strip()]
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -162,6 +201,8 @@ def main(argv: list[str] | None = None) -> None:
             interval_s=args.interval,
             domain_number=args.domain,
             grandmaster_identity=args.gm,
+            source_clock_identity=args.src_clock,
+            path_trace=_parse_path_arg(args.path),
         )
         endpoints[link] = PTPAnnounceEndpoint(cfg)
     else:
@@ -170,12 +211,16 @@ def main(argv: list[str] | None = None) -> None:
             bind_host=args.bind_host, source_port=args.source_port_a,
             interval_s=args.interval, domain_number=args.domain,
             grandmaster_identity=args.gm_a,
+            source_clock_identity=args.src_clock_a,
+            path_trace=_parse_path_arg(args.path_a),
         ))
         endpoints["B"] = PTPAnnounceEndpoint(EndpointConfig(
             link_id="B", target_host=args.target_b, target_port=args.target_port_b,
             bind_host=args.bind_host, source_port=args.source_port_b,
             interval_s=args.interval, domain_number=args.domain,
             grandmaster_identity=args.gm_b,
+            source_clock_identity=args.src_clock_b,
+            path_trace=_parse_path_arg(args.path_b),
         ))
 
     app = create_control_app(endpoints)
